@@ -1,0 +1,136 @@
+# Supabase PostgreSQL with CloudSync (sqlite-sync) built from source
+#
+# Works with both Supabase base image families:
+#   - Alpine-userland images, which both the PG15 and PG17 lines now ship
+#   - the older Ubuntu/glibc images (PG17 up to 17.6.1.071, PG15 up to 15.8.1.x)
+# Both families run a Nix-built, glibc-linked PostgreSQL, so the extension is
+# compiled in a glibc builder stage (official postgres image, the same toolchain
+# that produces the release artifacts) against the base image's own server
+# headers, and the identical .so is installed on either base. The runtime stage
+# needs no compiler, so its userland (apt vs apk) never matters.
+#
+# PG_MAJOR must match the major version of SUPABASE_POSTGRES_TAG; the
+# postgres-supabase-build Makefile target derives it automatically.
+ARG PG_MAJOR=17
+ARG SUPABASE_POSTGRES_TAG=17.6.1.170
+
+# Server headers of the base image: newer minor releases can add symbols that an
+# older server lacks, so the extension is compiled against the server it runs on
+FROM supabase/postgres:${SUPABASE_POSTGRES_TAG} AS supabase-headers
+ARG CLOUDSYNC_PG_CONFIG=""
+RUN set -eu; \
+    PG_CONFIG="${CLOUDSYNC_PG_CONFIG:-}"; \
+    if [ -z "$PG_CONFIG" ]; then \
+      for c in /root/.nix-profile/bin/pg_config /nix/var/nix/profiles/default/bin/pg_config "$(command -v pg_config || true)"; do \
+        if [ -x "$c" ]; then PG_CONFIG="$c"; break; fi; \
+      done; \
+    fi; \
+    if [ ! -x "$PG_CONFIG" ]; then echo "Error: pg_config not found${PG_CONFIG:+ at $PG_CONFIG}"; exit 1; fi; \
+    mkdir -p /tmp/pg-server-include; \
+    cp -rL "$(${PG_CONFIG} --includedir-server)/." /tmp/pg-server-include/; \
+    ${PG_CONFIG} --version
+
+# Build stage for CloudSync extension (glibc toolchain)
+FROM postgres:${PG_MAJOR} AS cloudsync-builder
+ARG PG_MAJOR
+
+# Install build dependencies (PGDG apt repo is preconfigured in this image)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    postgresql-server-dev-${PG_MAJOR} \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create directory for extension source
+WORKDIR /tmp/cloudsync
+
+# Copy entire source tree (needed for includes and makefiles)
+COPY src/ ./src/
+COPY modules/ ./modules/
+COPY docker/ ./docker/
+COPY Makefile .
+
+# Build the CloudSync extension against the base image's server headers
+COPY --from=supabase-headers /tmp/pg-server-include/ /tmp/pg-server-include/
+RUN make postgres-build PG_CONFIG=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config PG_INCLUDEDIR=/tmp/pg-server-include
+
+# Collect build artifacts
+RUN mkdir -p /tmp/cloudsync-artifacts/lib /tmp/cloudsync-artifacts/extension && \
+    cp /tmp/cloudsync/cloudsync.so /tmp/cloudsync-artifacts/lib/ && \
+    cp /tmp/cloudsync/src/postgresql/cloudsync--*.sql /tmp/cloudsync-artifacts/extension/ && \
+    cp /tmp/cloudsync/docker/postgresql/cloudsync.control /tmp/cloudsync-artifacts/extension/ && \
+    # Include per-release upgrade scripts so ALTER EXTENSION ... UPDATE works
+    if ls /tmp/cloudsync/src/postgresql/migrations/cloudsync--*--*.sql 1>/dev/null 2>&1; then \
+        cp /tmp/cloudsync/src/postgresql/migrations/cloudsync--*--*.sql /tmp/cloudsync-artifacts/extension/; \
+    fi
+
+# Runtime image based on Supabase Postgres. Docker Hub and public.ecr.aws carry
+# the same image; see Dockerfile.supabase.release for why this one is used.
+# make postgres-supabase-build rewrites this line to the running CLI image tag.
+FROM supabase/postgres:${SUPABASE_POSTGRES_TAG}
+
+# Extension version (derived from src/cloudsync.h by the Makefile and passed in
+# as a build arg); used only for the image label.
+ARG CLOUDSYNC_VERSION=unknown
+
+# pg_config is resolved dynamically at build time (its path differs between the
+# Ubuntu and Alpine Supabase bases). Pass --build-arg CLOUDSYNC_PG_CONFIG=<path>
+# to override. Kept an ARG so it does not leak into the built image.
+ARG CLOUDSYNC_PG_CONFIG=""
+
+# Install CloudSync extension artifacts
+COPY --from=cloudsync-builder /tmp/cloudsync-artifacts/ /tmp/cloudsync-artifacts/
+RUN set -eu; \
+    # Resolve pg_config: the Nix profiles the Supabase bases ship first, PATH last
+    PG_CONFIG="${CLOUDSYNC_PG_CONFIG:-}"; \
+    if [ -z "$PG_CONFIG" ]; then \
+      for c in /root/.nix-profile/bin/pg_config /nix/var/nix/profiles/default/bin/pg_config "$(command -v pg_config || true)"; do \
+        if [ -x "$c" ]; then PG_CONFIG="$c"; break; fi; \
+      done; \
+    fi; \
+    if [ ! -x "$PG_CONFIG" ]; then echo "Error: pg_config not found${PG_CONFIG:+ at $PG_CONFIG}"; exit 1; fi; \
+    PKGLIBDIR="$(${PG_CONFIG} --pkglibdir)"; \
+    # Supabase wraps postgres and overrides libdir via NIX_PGLIBDIR.
+    NIX_PGLIBDIR="$(grep -E '^export NIX_PGLIBDIR' /usr/bin/postgres | sed -E "s/.*'([^']+)'.*/\1/" || true)"; \
+    if [ -n "$NIX_PGLIBDIR" ]; then PKGLIBDIR="$NIX_PGLIBDIR"; fi; \
+    SHAREDIR_PGCONFIG="$(${PG_CONFIG} --sharedir)"; \
+    SHAREDIR_STD="/usr/share/postgresql"; \
+    install -d "$PKGLIBDIR" "$SHAREDIR_PGCONFIG/extension"; \
+    install -m 755 /tmp/cloudsync-artifacts/lib/cloudsync.so "$PKGLIBDIR/"; \
+    install -m 644 /tmp/cloudsync-artifacts/extension/cloudsync* "$SHAREDIR_PGCONFIG/extension/"; \
+    if [ "$SHAREDIR_STD" != "$SHAREDIR_PGCONFIG" ] && [ -d "$SHAREDIR_STD" ]; then \
+        install -d "$SHAREDIR_STD/extension"; \
+        install -m 644 /tmp/cloudsync-artifacts/extension/cloudsync* "$SHAREDIR_STD/extension/"; \
+    fi; \
+    rm -rf /tmp/cloudsync-artifacts
+
+# Verify installation
+RUN set -eu; \
+    PG_CONFIG="${CLOUDSYNC_PG_CONFIG:-}"; \
+    if [ -z "$PG_CONFIG" ]; then \
+      for c in /root/.nix-profile/bin/pg_config /nix/var/nix/profiles/default/bin/pg_config "$(command -v pg_config || true)"; do \
+        if [ -x "$c" ]; then PG_CONFIG="$c"; break; fi; \
+      done; \
+    fi; \
+    if [ ! -x "$PG_CONFIG" ]; then echo "Error: pg_config not found${PG_CONFIG:+ at $PG_CONFIG}"; exit 1; fi; \
+    NIX_PGLIBDIR="$(grep -E '^export NIX_PGLIBDIR' /usr/bin/postgres | sed -E "s/.*'([^']+)'.*/\1/" || true)"; \
+    echo "Verifying CloudSync extension installation..."; \
+    if [ -n "$NIX_PGLIBDIR" ]; then \
+        ls -la "$NIX_PGLIBDIR/cloudsync.so"; \
+    else \
+        ls -la "$(${PG_CONFIG} --pkglibdir)/cloudsync.so"; \
+    fi; \
+    ls -la "$(${PG_CONFIG} --sharedir)/extension/cloudsync"*; \
+    if [ -d "/usr/share/postgresql/extension" ]; then \
+        ls -la /usr/share/postgresql/extension/cloudsync*; \
+    fi; \
+    echo "CloudSync extension installed successfully"
+
+# Expose PostgreSQL port
+EXPOSE 5432
+
+# Return to root directory
+WORKDIR /
+
+# Add label with extension version
+LABEL org.sqliteai.cloudsync.version="${CLOUDSYNC_VERSION}" \
+      org.sqliteai.cloudsync.description="PostgreSQL with CloudSync CRDT extension"

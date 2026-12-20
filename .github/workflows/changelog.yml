@@ -1,0 +1,36 @@
+name: Release and Update Website Changelog
+
+on:
+  push:
+    tags:
+      # NOTE: this never matches. main.yml creates release tags without a "v"
+      # prefix (e.g. 1.1.3), so the changelog is published by running this
+      # workflow manually. Widening the filter is not enough on its own: the
+      # called workflow derives the version with ${GITHUB_REF#refs/tags/v} and
+      # rejects an unprefixed tag. Fixing it needs a change in changelog-action.
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      test_version:
+        description: "The fake version to test (e.g., 99.9.9)"
+        required: true
+        default: "99.9.9"
+
+jobs:
+  release:
+    # Repo default is read-only; the called workflow needs write, and a reusable
+    # workflow can never hold more than its caller.
+    permissions:
+      contents: write
+      issues: write
+    # Pin to a reviewed release tag (or, strongest, a full commit SHA) — not @main. See "Security" below.
+    uses: sqlitecloud/changelog-action/.github/workflows/action.yml@v1
+    with:
+      name: "SQLite-Sync"
+      stage_branch: ${{ vars.WEBSITE_STAGE_BRANCH }} # staging branch changelog PRs target
+      create_release: false
+    secrets:
+      personal_access_token: ${{ secrets.WEBSITE_REPO_PAT }}
+      website_repo: ${{ secrets.WEBSITE_REPO }}
+      website_changelog_dir: ${{ secrets.WEBSITE_CHANGELOG_DIR }}
+

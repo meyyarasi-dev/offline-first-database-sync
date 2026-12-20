@@ -1,0 +1,70 @@
+# Build artifacts
+build/
+dist/
+.build
+*.a
+*.sqlite
+/curl/src
+openssl/
+
+# Generated PostgreSQL extension files (produced from .in templates by
+# docker/Makefile.postgresql; version is derived from src/cloudsync.h)
+/docker/postgresql/cloudsync.control
+/src/postgresql/cloudsync--*.sql
+
+# Pre-built extension tarballs staged by CI for beta docker images
+/docker/postgresql/beta-artifacts/*.tar.gz
+
+# Test artifacts
+/coverage
+unittest
+.env
+
+# Generated Supabase secrets, if a deployment .env is ever pulled down locally
+/deploy/supabase-flyio/.env*
+
+# Node.js
+**/node_modules/**
+package-lock.json
+*.tsbuildinfo
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+packages/node/platform-packages/
+packages/node/test-artifacts/
+packages/node/test-output/
+packages/node/test-platform-packages/
+
+# iOS/macOS
+*.xcworkspacedata
+*.xcuserstate
+*.xcbkptlist
+*.plist
+
+# Android
+.gradle/
+*.aar
+local.properties
+jniLibs/
+*.apk
+*.ap_
+*.dex
+
+# IDE
+.idea/
+*.iml
+*.swp
+*.swo
+
+# System
+.DS_Store
+Thumbs.db
+*.o
+
+# Dart/Flutter
+.dart_tool/
+pubspec.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+packages/flutter/native_libraries/
